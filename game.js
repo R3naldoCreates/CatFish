@@ -29,10 +29,10 @@
     const GOLDEN_COLOR = '#FFD700';
 
     const QUALITY_CONFIG = {
-        low:    { dpr: 1,   rays: 0, bubbles: 0,   motes: 0,   popParticles: 6,  caustics: false },
-        medium: { dpr: 1.5, rays: 2, bubbles: 50,  motes: 150, popParticles: 8,  caustics: true },
-        high:   { dpr: 2,   rays: 4, bubbles: 90,  motes: 300, popParticles: 10, caustics: true },
-        ultra:  { dpr: 3,   rays: 5, bubbles: 140, motes: 500, popParticles: 14, caustics: true }
+        low:    { dpr: 1,   motes: 0,   popParticles: 6 },
+        medium: { dpr: 1.5, motes: 150, popParticles: 8 },
+        high:   { dpr: 2,   motes: 300, popParticles: 10 },
+        ultra:  { dpr: 3,   motes: 500, popParticles: 14 }
     };
 
     // ============================== Rules (pure, self-testable) ==============================
@@ -163,10 +163,8 @@
     let animTime = 0;
 
     // quality-driven objects (rebuilt on quality change)
-    let raysGroup = null, bubblePoints = null, bubbleSpeeds = null, motePoints = null, moteDrift = null;
-    let causticsMats = [];
+    let motePoints = null, moteDrift = null;
     let floorMesh = null;
-    let causticsMeshes = [];
 
     // lily pad sprite textures from Renaldo's asset sheet (extracted to /textures/lilypads)
     const PAD_TEXTURES = [];
@@ -174,7 +172,7 @@
 
     // shared fish geometry/material caches
     const FISH_GEO = {};   // per type: one merged, spine-ready geometry
-    let glowTexture, ringGeo, starGeo, starMat, shadowGeo;
+    let glowTexture, ringGeo, starGeo, starMat;
 
     function initThree() {
         if (typeof THREE === 'undefined') throw new Error('three.js failed to load');
@@ -182,17 +180,17 @@
         renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
         scene = new THREE.Scene();
         scene.background = new THREE.Color(0x1a5276);
-        scene.fog = new THREE.FogExp2(0x1a5276, 0.015);
+        scene.fog = new THREE.FogExp2(0x1a5276, 0.012);
 
         camera = new THREE.PerspectiveCamera(55, 1, 0.1, 300);
 
         raycaster = new THREE.Raycaster();
 
-        scene.add(new THREE.HemisphereLight(0xbfe3ff, 0x3d5a2e, 0.85));
-        const sun = new THREE.DirectionalLight(0xfff2d9, 0.9);
+        scene.add(new THREE.HemisphereLight(0xbfe3ff, 0x3d5a2e, 0.6));
+        const sun = new THREE.DirectionalLight(0xfff2d9, 0.7);
         sun.position.set(10, 30, 8);
         scene.add(sun);
-        scene.add(new THREE.AmbientLight(0x406080, 0.35));
+        scene.add(new THREE.AmbientLight(0x406080, 0.28));
 
         buildSharedAssets();
         buildEnvironment();
@@ -247,26 +245,6 @@
 
     // ============================== Environment ==============================
 
-    function makeCausticsTexture() {
-        const c = document.createElement('canvas');
-        c.width = c.height = 256;
-        const g = c.getContext('2d');
-        g.clearRect(0, 0, 256, 256);
-        g.strokeStyle = 'rgba(255,255,255,0.55)';
-        g.lineCap = 'round';
-        for (let i = 0; i < 40; i++) {
-            g.lineWidth = 2 + Math.random() * 3;
-            g.beginPath();
-            const x = Math.random() * 256, y = Math.random() * 256, r = 6 + Math.random() * 14;
-            const a0 = Math.random() * Math.PI * 2, a1 = a0 + 1 + Math.random() * 2.5;
-            g.arc(x, y, r, a0, a1);
-            g.stroke();
-        }
-        const tex = new THREE.CanvasTexture(c);
-        tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-        return tex;
-    }
-
     const FLOOR_SETS = [
         { id: 'sand', label: 'Sand' },
         { id: 'sandstones', label: 'Sand & Stones' },
@@ -288,7 +266,7 @@
             map: maps[0],
             normalMap: maps[1], normalScale: new THREE.Vector2(0.5, 0.5),
             roughnessMap: maps[2], roughness: 1, metalness: 0,
-            color: 0x8fb0c0   // blue-water multiply — the floor's grain shows through
+            color: 0xa9bcc6   // blue-water multiply — mid-tone so the grain stays visible
         });
         floorMesh = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), floorMat);
         floorMesh.rotation.x = -Math.PI / 2;
@@ -307,99 +285,20 @@
         }
     }
 
-    function buildCaustics() {
-        clearCaustics();
-        const q = QUALITY_CONFIG[settings.quality];
-        if (!q.caustics) return;
-        for (const [y, opacity, repeat] of [[FLOOR_Y + 0.05, 0.1, 26], [SURFACE_Y + 0.02, 0.09, 18]]) {
-            const tex = makeCausticsTexture();
-            tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-            tex.repeat.set(repeat, repeat);
-            const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity, blending: THREE.AdditiveBlending, depthWrite: false });
-            const plane = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), mat);
-            plane.rotation.x = -Math.PI / 2;
-            plane.position.y = y;
-            scene.add(plane);
-            causticsMats.push(mat);
-        }
-    }
-
-    function clearCaustics() {
-        for (const mat of causticsMats) {
-            const mesh = causticsMeshes.find(m => m.material === mat);
-            if (mesh) { scene.remove(mesh); mesh.geometry.dispose(); }
-            if (mat.map) mat.map.dispose();
-            mat.dispose();
-        }
-        causticsMats = [];
-        causticsMeshes = [];
-    }
-
     function buildEnvironment() {
-        causticsMats = [];
-        causticsMeshes = [];
         buildFloor();
-        buildCaustics();
 
         // water surface tint (the whole scene is seen through it)
         const surface = new THREE.Mesh(
             new THREE.PlaneGeometry(400, 400),
-            new THREE.MeshBasicMaterial({ color: 0x2a7fb8, transparent: true, opacity: 0.14, depthWrite: false })
+            new THREE.MeshBasicMaterial({ color: 0x2a7fb8, transparent: true, opacity: 0.1, depthWrite: false })
         );
         surface.rotation.x = -Math.PI / 2;
         surface.position.y = SURFACE_Y;
         scene.add(surface);
 
-        buildLightRays();
-        buildBubbles();
         buildMotes();
         decorateFloor();
-    }
-
-    function buildLightRays() {
-        if (raysGroup) { scene.remove(raysGroup); }
-        const q = QUALITY_CONFIG[settings.quality];
-        raysGroup = new THREE.Group();
-        // seen from directly above, vertical ray planes vanish edge-on — instead
-        // float near-horizontal planes above the surface as soft diagonal streaks
-        const geo = new THREE.PlaneGeometry(2.2, 30);
-        for (let i = 0; i < q.rays; i++) {
-            const mat = new THREE.MeshBasicMaterial({
-                color: 0xffffff, transparent: true, opacity: 0.05,
-                blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide
-            });
-            const ray = new THREE.Mesh(geo, mat);
-            ray.position.set(
-                (Math.random() - 0.5) * 26,
-                SURFACE_Y + 3 + Math.random() * 3,
-                (Math.random() - 0.5) * 18
-            );
-            ray.rotation.x = -Math.PI / 2 + 0.3 + Math.random() * 0.15;
-            ray.rotation.z = (Math.random() - 0.5) * 0.8;
-            ray.userData.phase = Math.random() * Math.PI * 2;
-            raysGroup.add(ray);
-        }
-        scene.add(raysGroup);
-    }
-
-    function buildBubbles() {
-        if (bubblePoints) { scene.remove(bubblePoints); bubblePoints.geometry.dispose(); bubblePoints.material.dispose(); bubblePoints = null; }
-        const q = QUALITY_CONFIG[settings.quality];
-        const n = q.bubbles;
-        if (!n) return;
-        const pos = new Float32Array(n * 3);
-        bubbleSpeeds = new Float32Array(n);
-        for (let i = 0; i < n; i++) {
-            pos[i * 3] = (Math.random() - 0.5) * 60;
-            pos[i * 3 + 1] = FLOOR_Y + Math.random() * (SURFACE_Y - FLOOR_Y);
-            pos[i * 3 + 2] = (Math.random() - 0.5) * 50;
-            bubbleSpeeds[i] = 0.8 + Math.random() * 1.6;
-        }
-        const geo = new THREE.BufferGeometry();
-        geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-        const mat = new THREE.PointsMaterial({ color: 0xeaf9ff, size: 0.4, transparent: true, opacity: 0.3, depthWrite: false });
-        bubblePoints = new THREE.Points(geo, mat);
-        scene.add(bubblePoints);
     }
 
     function buildMotes() {
@@ -502,7 +401,13 @@
             mesh.rotation.y = Math.random() * Math.PI * 2;
             scene.add(mesh);
 
-            lilyPads.push({ x, z, rx: r, rz: r, mesh, mat });
+            lilyPads.push({
+                x, z, rx: r, rz: r, mesh, mat,
+                bobPhase: Math.random() * Math.PI * 2,
+                spinPhase: Math.random() * Math.PI * 2,
+                vx: (Math.random() - 0.5) * 0.24,   // very slow drift, ~0.1 units/s
+                vz: (Math.random() - 0.5) * 0.24
+            });
         }
     }
 
@@ -521,8 +426,6 @@
         ringGeo.rotateX(-Math.PI / 2);
         starGeo = new THREE.OctahedronGeometry(0.35, 0);
         starMat = new THREE.MeshStandardMaterial({ color: 0xffd700, emissive: 0xaa8800, roughness: 0.3 });
-        shadowGeo = new THREE.CircleGeometry(0.5, 20);
-        shadowGeo.rotateX(-Math.PI / 2);
 
         // soft radial glow sprite for golden fish
         const c = document.createElement('canvas');
@@ -750,19 +653,10 @@
             group.add(starMesh);
         }
 
-        // soft shadow blob trailing just under each fish — from the top-down camera
-        // a floor-level shadow lands far from its fish (perspective parallax), so
-        // this fake sits close and reads as depth shading instead
-        const shadowMat = new THREE.MeshBasicMaterial({ color: 0x0a1a24, transparent: true, opacity: 0.24, depthWrite: false });
-        const shadow = new THREE.Mesh(shadowGeo, shadowMat);
-        shadow.position.set(x, baseY - 1.1, z);
-        shadow.scale.setScalar(len * 0.8);
-        scene.add(shadow);
-
         scene.add(group);
 
         return {
-            id, group, mesh, shadow, shadowMat, baseMat: mat, baseMatOpacity: isGhost ? 0.5 : 1,
+            id, group, mesh, baseMat: mat, baseMatOpacity: isGhost ? 0.5 : 1,
             glowSprite, glowMat, starMesh,
             u: mat.userData.u,
             mats: [],
@@ -780,8 +674,6 @@
 
     function removeFish(f) {
         scene.remove(f.group);
-        scene.remove(f.shadow);
-        f.shadowMat.dispose();
         if (f.baseMat) f.baseMat.dispose();
         if (f.glowMat) f.glowMat.dispose();
         for (const m of f.mats) m.dispose();
@@ -983,7 +875,6 @@
                 const s = 1 + (1 - Math.max(0, f.popOpacity)) * 0.5;
                 f.group.scale.setScalar(s);
                 for (const fm of f.fadeMats) fm.m.opacity = fm.base * Math.max(0, f.popOpacity);
-                f.shadowMat.opacity = 0.24 * Math.max(0, f.popOpacity);
                 if (f.popOpacity <= 0) {
                     removeFish(f);
                     fish.splice(i, 1);
@@ -1042,8 +933,6 @@
                 f.u.uAmp.value = boosting ? 0.34 : 0.27;
             }
 
-            f.shadow.position.set(f.x, f.y - 1.1, f.z);
-            f.shadow.scale.setScalar(f.len * 0.8 * f.spawnScale);
 
             if (f.starMesh) {
                 f.starMesh.rotation.y += dt * 3;
@@ -1128,19 +1017,6 @@
     }
 
     function updateAmbience(dt) {
-        if (bubblePoints) {
-            const pos = bubblePoints.geometry.attributes.position;
-            for (let i = 0; i < pos.count; i++) {
-                let y = pos.array[i * 3 + 1] + bubbleSpeeds[i] * dt;
-                if (y > SURFACE_Y) {
-                    y = FLOOR_Y;
-                    pos.array[i * 3] = (Math.random() - 0.5) * 60;
-                    pos.array[i * 3 + 2] = (Math.random() - 0.5) * 50;
-                }
-                pos.array[i * 3 + 1] = y;
-            }
-            pos.needsUpdate = true;
-        }
         if (motePoints) {
             const pos = motePoints.geometry.attributes.position;
             for (let i = 0; i < pos.count; i++) {
@@ -1151,14 +1027,17 @@
             }
             pos.needsUpdate = true;
         }
-        if (raysGroup) {
-            raysGroup.children.forEach((ray, i) => {
-                ray.material.opacity = 0.03 + 0.02 * (0.5 + 0.5 * Math.sin(animTime * 0.7 + ray.userData.phase));
-            });
-        }
-        for (const mat of causticsMats) {
-            mat.map.offset.x += dt * 0.012;
-            mat.map.offset.y += dt * 0.008;
+        // lily pads bob with the ripples and drift very slowly across the pond
+        for (const p of lilyPads) {
+            p.x += p.vx * dt;
+            p.z += p.vz * dt;
+            if (p.x < bounds.minX + 1 || p.x > bounds.maxX - 1) p.vx = -p.vx;
+            if (p.z < bounds.minZ + 1 || p.z > bounds.maxZ - 1) p.vz = -p.vz;
+            p.mesh.position.x = p.x;
+            p.mesh.position.z = p.z;
+            p.mesh.position.y = SURFACE_Y + 0.06 + Math.sin(animTime * 0.9 + p.bobPhase) * 0.07;
+            p.mesh.rotation.x = Math.sin(animTime * 0.7 + p.bobPhase * 1.3) * 0.05;
+            p.mesh.rotation.z = Math.cos(animTime * 0.6 + p.spinPhase) * 0.05;
         }
     }
 
@@ -1491,10 +1370,8 @@
         settings.quality = q;
         saveSettings();
         applyPixelRatio();
-        buildLightRays();
         buildBubbles();
         buildMotes();
-        buildCaustics();
         updateQualityButtons();
     }
 
@@ -1765,6 +1642,8 @@
                 return { x: (v.x + 1) / 2 * window.innerWidth, y: (-v.y + 1) / 2 * window.innerHeight };
             },
             tapAt: (cx, cy, pid) => tapFromClient(cx, cy, pid || 'test'),
+            pads: () => lilyPads.map(p => ({ x: Math.round(p.x * 10) / 10, z: Math.round(p.z * 10) / 10 })),
+            floorMat: () => floorMesh.material,
             endGame: () => endGame(),
             spawn: kind => fish.push(createFish(kind === 'boss', kind === 'fast', kind === 'golden'))
         };
