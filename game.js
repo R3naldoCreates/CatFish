@@ -160,6 +160,7 @@
 
     let renderer, scene, camera, raycaster, canvas;
     let bounds = { minX: -16, maxX: 16, minZ: -12, maxZ: 12 };
+    let floorBounds = { minX: -16, maxX: 16, minZ: -12, maxZ: 12 };   // screen corners at pond-floor depth
     let animTime = 0;
 
     // quality-driven objects (rebuilt on quality change)
@@ -218,18 +219,28 @@
     }
 
     // Where do the screen corners hit the fish layer? That rectangle is the play area.
+    // Where the screen corners hit the fish layer (inset) and the pond floor (exact).
+    // The floor rectangle is wider and further back than the fish one because the camera
+    // looks down at an angle, so edge-anchored floor items use it to sit exactly half
+    // off-screen on all four sides.
     function computeBounds() {
         const corners = [[-1, -1], [1, -1], [-1, 1], [1, 1]];
-        let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity, ok = true;
+        const span = { minX: Infinity, maxX: -Infinity, minZ: Infinity, maxZ: -Infinity };
+        const floorSpan = { minX: Infinity, maxX: -Infinity, minZ: Infinity, maxZ: -Infinity };
+        let ok = true;
         for (const [nx, ny] of corners) {
             raycaster.setFromCamera({ x: nx, y: ny }, camera);
             const hit = rayPointAtY(raycaster.ray, BOUNDS_Y);
-            if (!hit) { ok = false; break; }
-            minX = Math.min(minX, hit.x); maxX = Math.max(maxX, hit.x);
-            minZ = Math.min(minZ, hit.z); maxZ = Math.max(maxZ, hit.z);
+            const floorHit = rayPointAtY(raycaster.ray, FLOOR_Y);
+            if (!hit || !floorHit) { ok = false; break; }
+            for (const [s, h] of [[span, hit], [floorSpan, floorHit]]) {
+                s.minX = Math.min(s.minX, h.x); s.maxX = Math.max(s.maxX, h.x);
+                s.minZ = Math.min(s.minZ, h.z); s.maxZ = Math.max(s.maxZ, h.z);
+            }
         }
         if (ok) {
-            bounds = { minX: minX + 3, maxX: maxX - 3, minZ: minZ + 3, maxZ: maxZ - 3 };
+            bounds = { minX: span.minX + 3, maxX: span.maxX - 3, minZ: span.minZ + 3, maxZ: span.maxZ - 3 };
+            floorBounds = floorSpan;
         }
         // ponytail: if corner rays miss the plane we silently keep the previous bounds —
         // only possible with extreme aspect ratios; upgrade path: reposition camera on resize.
@@ -298,7 +309,6 @@
         scene.add(surface);
 
         buildMotes();
-        decorateFloor();
     }
 
     function buildMotes() {
@@ -322,39 +332,118 @@
         scene.add(motePoints);
     }
 
-    function decorateFloor() {
-        // a loose ring of rocks and plants frames the play area
-        const rockMat = new THREE.MeshStandardMaterial({ color: 0x8a7f6f, roughness: 0.95, flatShading: true });
-        const plantMat = new THREE.MeshStandardMaterial({ color: 0x2e7d43, roughness: 0.9, flatShading: true });
-        const plantMat2 = new THREE.MeshStandardMaterial({ color: 0x3d9a55, roughness: 0.9, flatShading: true });
-        const rockGeo = new THREE.IcosahedronGeometry(1, 0);
-        const plantGeo = new THREE.ConeGeometry(0.5, 1, 6);
+    // Floor items: sprite planes from Renaldo's "Pond Rocks and Aquatic Plants" sheet,
+    // in /textures/flooritems. Scattered randomly on each generation, standing still.
+    // The art is painted top-down, so they lie flat on the floor like the lily pads,
+    // just above it. `size` is the on-world height; width follows each image's real
+    // aspect ratio once loaded, so replacement PNGs with the same names drop in
+    // without code changes.
+    const FLOOR_ITEMS = [];
+    for (let i = 0; i < 12; i++) FLOOR_ITEMS.push({ file: 'rock_' + i,    size: 6.6 });
+    for (const i of [0, 3, 4, 6, 7, 8, 10, 11, 15, 17, 19]) FLOOR_ITEMS.push({ file: 'pebble_' + i, size: 2.1 });
+    for (let i = 0; i < 7; i++) FLOOR_ITEMS.push({ file: 'plant_' + i,   size: 5.7 });
 
-        const place = (x, z) => {
-            const r = new THREE.Mesh(rockGeo, rockMat);
-            r.position.set(x, FLOOR_Y + 0.3, z);
-            r.scale.set(1 + Math.random() * 1.6, 0.8 + Math.random() * 0.8, 1 + Math.random() * 1.6);
-            r.rotation.y = Math.random() * Math.PI;
-            scene.add(r);
-        };
-        const plant = (x, z, h) => {
-            const p = new THREE.Mesh(plantGeo, Math.random() < 0.5 ? plantMat : plantMat2);
-            p.position.set(x, FLOOR_Y + h / 2, z);
-            p.scale.set(0.8 + Math.random() * 0.6, h, 0.8 + Math.random() * 0.6);
-            p.rotation.z = (Math.random() - 0.5) * 0.25;
-            scene.add(p);
-        };
+    let floorItemTextures = null;
 
-        const ring = 26;
-        for (let i = 0; i < 10; i++) {
-            const a = (i / 10) * Math.PI * 2 + Math.random() * 0.4;
-            place(Math.cos(a) * ring, Math.sin(a) * ring * 0.8);
+    function getFloorItemTextures() {
+        if (!floorItemTextures) {
+            const loader = new THREE.TextureLoader();
+            floorItemTextures = {};
+            for (const item of FLOOR_ITEMS) {
+                if (!floorItemTextures[item.file]) {
+                    // placeholder aspect until the image arrives; once the last one lands,
+                    // the menu pond is re-scattered so it uses the true proportions
+                    const tex = loader.load('textures/flooritems/' + item.file + '.png', loaded => {
+                        loaded.aspect = loaded.image.width / loaded.image.height;
+                        const waiting = FLOOR_ITEMS.some(i => floorItemTextures[i.file].aspect === 1);
+                        if (!waiting && gameState === 'menu') decorateFloor();
+                    });
+                    floorItemTextures[item.file] = Object.assign(tex, { aspect: 1 });
+                }
+            }
         }
-        for (let i = 0; i < 14; i++) {
-            const a = (i / 14) * Math.PI * 2 + Math.random() * 0.3;
-            const x = Math.cos(a) * (ring + 2), z = Math.sin(a) * (ring + 2) * 0.8;
-            plant(x, z, 2 + Math.random() * 3.5);
-            if (Math.random() < 0.5) plant(x + 1.2, z + 0.8, 1.5 + Math.random() * 2);
+        return floorItemTextures;
+    }
+
+    let floorItems = [];   // current scatter's meshes
+
+    // Material for one pond-floor item: its sprite is faded toward the water colour
+    // and shifted blue, like something seen through water. depthWrite is on so a fish
+    // swimming in front of a rock is drawn over it instead of underneath.
+    function makeUnderwaterMaterial(tex) {
+        const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: true });
+        mat.customProgramCacheKey = () => 'underwater';
+        mat.onBeforeCompile = (shader) => {
+            shader.fragmentShader = shader.fragmentShader
+                .replace('#include <map_fragment>', [
+                    '#include <map_fragment>',
+                    // water absorbs warm light first: blue survives, reds drop off
+                    'diffuseColor.rgb *= vec3(0.62, 0.86, 1.18);',
+                    // wash out: blend toward the water colour
+                    'diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.30, 0.52, 0.66), 0.38);'
+                ].join('\n'));
+        };
+        return mat;
+    }
+
+    function decorateFloor() {
+        // clear the previous scatter so every pond generation gets a fresh layout
+        for (const m of floorItems) { scene.remove(m); m.material.dispose(); }
+        floorItems = [];
+        const textures = getFloorItemTextures();
+        const planeGeo = new THREE.PlaneGeometry(1, 1);
+        const placed = [];   // {x, z, r} for simple overlap rejection
+
+        // some items sit half off-screen along each edge (left, right, top, bottom) so
+        // the pond is framed and the middle isn't crammed; which ones changes every scatter.
+        // Anchored to floorBounds — where the screen edge actually meets the pond floor —
+        // so they line up on all four sides.
+        const order = FLOOR_ITEMS.slice();
+        for (let i = order.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [order[i], order[j]] = [order[j], order[i]];
+        }
+        const edges = ['left', 'right', 'top', 'bottom', 'left', 'right', 'top', 'bottom'];
+        const fb = floorBounds;
+
+        for (let n = 0; n < order.length; n++) {
+            const item = order[n];
+            const tex = textures[item.file];
+            const width = item.size * tex.aspect, height = item.size;
+            const radius = Math.max(width, height) * 0.5;
+            let x = 0, z = 0;
+            if (n < edges.length) {
+                // centred on the screen boundary: half in view, half off
+                const along = 0.12 + Math.random() * 0.76;   // avoid the corners
+                if (edges[n] === 'left')       { x = fb.minX; z = fb.minZ + along * (fb.maxZ - fb.minZ); }
+                else if (edges[n] === 'right') { x = fb.maxX; z = fb.minZ + along * (fb.maxZ - fb.minZ); }
+                else if (edges[n] === 'top')   { z = fb.minZ; x = fb.minX + along * (fb.maxX - fb.minX); }
+                else                           { z = fb.maxZ; x = fb.minX + along * (fb.maxX - fb.minX); }
+                // if two items on the same edge overlap, slide this one along the edge until clear
+                const vertical = edges[n] === 'left' || edges[n] === 'right';
+                for (let tries = 0; tries < 20 && placed.some(p => Math.hypot(x - p.x, z - p.z) < radius + p.r); tries++) {
+                    if (vertical) z = Math.min(fb.maxZ - radius, Math.max(fb.minZ + radius, z + (radius + 0.5) * (Math.random() < 0.5 ? 1 : -1)));
+                    else x = Math.min(fb.maxX - radius, Math.max(fb.minX + radius, x + (radius + 0.5) * (Math.random() < 0.5 ? 1 : -1)));
+                }
+            } else {
+                // the rest go anywhere in the pond (plus margin), not overlapping another item
+                let ok = false;
+                for (let tries = 0; tries < 60 && !ok; tries++) {
+                    x = bounds.minX - 4 + radius + Math.random() * (bounds.maxX - bounds.minX + 8 - 2 * radius);
+                    z = bounds.minZ - 4 + radius + Math.random() * (bounds.maxZ - bounds.minZ + 8 - 2 * radius);
+                    ok = placed.every(p => Math.hypot(x - p.x, z - p.z) > radius + p.r);
+                }
+            }
+            placed.push({ x, z, r: radius });
+
+            const mesh = new THREE.Mesh(planeGeo, makeUnderwaterMaterial(tex));
+            // flat on the floor like a lily pad, just above it, turned a random way
+            mesh.scale.set(width, height, 1);
+            mesh.rotation.x = -Math.PI / 2;
+            mesh.rotation.z = Math.random() * Math.PI * 2;
+            mesh.position.set(x, FLOOR_Y + 0.2, z);
+            scene.add(mesh);
+            floorItems.push(mesh);
         }
     }
 
@@ -1130,6 +1219,7 @@
         document.getElementById('timer-display').classList.toggle('hidden', settings.foreverMode);
 
         buildLilyPads();
+        decorateFloor();   // fresh random scatter of rocks, pebbles and plants
 
         for (let i = 0; i < settings.fishCount; i++) fish.push(createFish(false, false, false, true));
 
@@ -1619,6 +1709,7 @@
         applySettingsToUI();
         loadHighScores();
         buildLilyPads();
+        decorateFloor();   // the pond behind the menu gets a scatter too
 
         // ambient fish behind the menu, so the pond is alive before the first tap
         for (let i = 0; i < 5; i++) fish.push(createFish(false, false, false, true));
@@ -1644,6 +1735,7 @@
             tapAt: (cx, cy, pid) => tapFromClient(cx, cy, pid || 'test'),
             pads: () => lilyPads.map(p => ({ x: Math.round(p.x * 10) / 10, z: Math.round(p.z * 10) / 10 })),
             floorMat: () => floorMesh.material,
+            floorItems: () => floorItems.map(m => ({ x: Math.round(m.position.x * 10) / 10, z: Math.round(m.position.z * 10) / 10 })),
             endGame: () => endGame(),
             spawn: kind => fish.push(createFish(kind === 'boss', kind === 'fast', kind === 'golden'))
         };
